@@ -228,9 +228,11 @@ def main():
         time.sleep(0.15)
         pixel_corners(hwnd)
         checks.append("24 MP image rendered with correct corner pixels")
-        assert [text(get_item(hwnd, i)) for i in range(100, 108)] == [
-            "Open", "Previous", "Next", "Fit", "100%", "Rotate", "Full screen", "Help"]
-        checks.append("eight labelled native toolbar buttons")
+        captions = {100: "Open", 101: "Previous", 102: "Next", 103: "Fit",
+                    104: "100%", 105: "Rotate right", 106: "Full screen",
+                    107: "Help", 132: "Rotate left", 146: "HDR"}
+        assert {ident: text(get_item(hwnd, ident)) for ident in captions} == captions
+        checks.append("eight labelled toolbar buttons and two labelled viewport controls")
         time.sleep(0.5)
         key(hwnd, 0x27)
         second = wait(lambda: events(log, "image")[1:] or None, "next image")[0]
