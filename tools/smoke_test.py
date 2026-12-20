@@ -177,7 +177,7 @@ def pixel_corners(hwnd, rotated=False):
     rect = W.RECT()
     assert get_rect(hwnd, C.byref(rect))
     dpi = get_dpi(hwnd) / 96
-    top, height = 52 * dpi, rect.bottom - 86 * dpi
+    top, height = 40 * dpi, rect.bottom - 64 * dpi
     iw, ih = (4000, 6000) if rotated else (6000, 4000)
     scale = min(rect.right / iw, height / ih, 1)
     left, upper = (rect.right - iw * scale) / 2, top + (height - ih * scale) / 2

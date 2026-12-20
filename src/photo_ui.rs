@@ -8,7 +8,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Result, w},
+    core::{PCWSTR, PWSTR, Result, w},
 };
 
 pub(crate) const PREVIOUS: u16 = 101;
@@ -68,12 +68,6 @@ pub(crate) fn layout(buttons: &[(u16, HWND)], view: RECT, dpi: f32, show: bool) 
             }
             let mut old = RECT::default();
             let _ = GetClientRect(window, &mut old);
-            if old.right != width || old.bottom != height {
-                let region = CreateEllipticRgn(0, 0, width, height);
-                if !region.is_invalid() && SetWindowRgn(window, Some(region), false) == 0 {
-                    let _ = DeleteObject(region.into());
-                }
-            }
             let _ = SetWindowPos(
                 window,
                 Some(HWND_TOP),
@@ -83,11 +77,17 @@ pub(crate) fn layout(buttons: &[(u16, HWND)], view: RECT, dpi: f32, show: bool) 
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            if old.right != width || old.bottom != height {
+                let region = CreateEllipticRgn(0, 0, width, height);
+                if !region.is_invalid() && SetWindowRgn(window, Some(region), true) == 0 {
+                    let _ = DeleteObject(region.into());
+                }
+            }
         }
     }
 }
 
-pub(crate) fn draw(item: &DRAWITEMSTRUCT) {
+pub(crate) fn draw(item: &DRAWITEMSTRUCT, photo: bool) {
     let rect = item.rcItem;
     let width = rect.right - rect.left;
     let x = rect.left + width / 2;
@@ -95,7 +95,13 @@ pub(crate) fn draw(item: &DRAWITEMSTRUCT) {
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
     let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
     let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
-    let background = if selected { 0x68605c } else { 0x34302e };
+    let background = if selected {
+        0x68605c
+    } else if photo && !disabled && hovered(item.hwndItem) {
+        0x514a45
+    } else {
+        0x34302e
+    };
     let foreground = if disabled { 0x818181 } else { 0xf9f9f9 };
     let direction = if item.CtlID == u32::from(PREVIOUS) {
         -1

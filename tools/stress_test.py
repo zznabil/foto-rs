@@ -15,6 +15,7 @@ import random
 import platform
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from PIL import Image
@@ -85,7 +86,7 @@ def center_color(hwnd, target):
     _, _, w, h = rect(hwnd, True)
     dpi = s.get_dpi(hwnd) / 96
     def matches():
-        actual = pixel(hwnd, math.floor(w/2), math.floor((52*dpi+h-34*dpi)/2))
+        actual = pixel(hwnd, math.floor(w/2), math.floor((40*dpi+h-24*dpi)/2))
         return all(abs(a-b)<5 for a,b in zip(actual,target))
     s.wait(matches,f"native window center pixel {target}",3)
 
@@ -243,17 +244,21 @@ class Suite:
             s.wait(lambda:not s.windows(view.process.pid,'#32770'),'picker closed')
             for _ in range(8): view.drop(selected)
             center_color(view.hwnd,self.red)
-            long_path=self.output/'long'/('a'*90)/('b'*90)/('c'*90)/'photo.png'
-            extended=Path('\\\\?\\'+str(long_path))
-            extended.parent.mkdir(parents=True)
-            extended.write_bytes((self.assets/'photo1.png').read_bytes())
-            assert len(str(long_path))>260
-            view.drop(long_path)
-            center_color(view.hwnd,self.red)
+            with tempfile.TemporaryDirectory(prefix='foto-long-') as native:
+                long_path=Path(native)/('a'*90)/('b'*90)/('c'*90)/'photo.png'
+                assert len(str(long_path))>260
+                long_path.parent.mkdir(parents=True)
+                long_path.write_bytes((self.assets/'photo1.png').read_bytes())
+                view.drop(long_path)
+                center_color(view.hwnd,self.red)
         finally:view.close()
 
     def j02(self):
-        folder = self.output/'case-and-order';folder.mkdir()
+        # Case-insensitive Windows directory semantics cannot be assumed for a remote share.
+        with tempfile.TemporaryDirectory(prefix='foto-case-and-order-') as native:
+            self.check_case_and_order(Path(native))
+
+    def check_case_and_order(self, folder):
         for name, color in [('photo1.png',self.red),('photo2.png',self.green),('photo10.png',self.blue)]:
             Image.new('RGB',(400,300),color).save(folder/name)
         (folder/'ignore.txt').write_text('not an image')
@@ -506,7 +511,7 @@ class Suite:
                 view.drop(ROOT/'tests/fixtures'/f'orientation-{orientation}.jpg')
                 width,height=(64,48) if orientation<=4 else (48,64)
                 _,_,w,h=rect(view.hwnd,True);dpi=s.get_dpi(view.hwnd)/96
-                left=(w-width)/2;top=(52*dpi+h-34*dpi-height)/2
+                left=(w-width)/2;top=(40*dpi+h-24*dpi-height)/2
                 with s.client_dc(view.hwnd) as (dc,_,_):
                     for corner,(x,y) in enumerate([(0.25,0.25),(.75,.25),(.25,.75),(.75,.75)]):
                         value=s.get_pixel(dc,round(left+x*width),round(top+y*height))
@@ -578,8 +583,8 @@ class Suite:
                 width,height=(8192,3640) if orientation<=4 else (3640,8192)
                 assert (int(row['width']),int(row['height']))==(width,height),row
                 _,_,w,h=rect(view.hwnd,True);dpi=s.get_dpi(view.hwnd)/96
-                scale=min(w/width,(h-86*dpi)/height)
-                left,top=(w-width*scale)/2,52*dpi+(h-86*dpi-height*scale)/2
+                scale=min(w/width,(h-64*dpi)/height)
+                left,top=(w-width*scale)/2,40*dpi+(h-64*dpi-height*scale)/2
                 for corner,(x,y) in enumerate([(.25,.25),(.75,.25),(.25,.75),(.75,.75)]):
                     actual=pixel(view.hwnd,left+x*width*scale,top+y*height*scale)
                     target=colors[expected[orientation-1][corner]]
@@ -649,7 +654,7 @@ class Suite:
         try:
             s.send(view.hwnd,0x111,104,0)
             _,_,w,h=rect(view.hwnd,True);dpi=s.get_dpi(view.hwnd)/96
-            x=round(w/2+123);y=round((52*dpi+h-34*dpi)/2+83)
+            x=round(w/2+123);y=round((40*dpi+h-24*dpi)/2+83)
             def red_width():
                 with s.client_dc(view.hwnd) as (dc,_,_):
                     return sum((s.get_pixel(dc,x+offset,y)&0xffffff)==255 for offset in range(-30,31))

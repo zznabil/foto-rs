@@ -17,6 +17,7 @@ use windows_numerics::Matrix3x2;
 
 pub const TOOLBAR: f32 = 52.0;
 pub const STATUS: f32 = 34.0;
+pub const PHOTO_CHROME: f32 = 24.0;
 
 pub struct Renderer {
     target: ID2D1DCRenderTarget,
@@ -129,12 +130,12 @@ impl Renderer {
         view: &View,
         status: &str,
         error: Option<&str>,
-        toolbar: Option<f32>,
+        chrome: Option<(f32, f32)>,
         dpi: f32,
     ) -> Result<()> {
         unsafe {
-            let fullscreen = toolbar.is_none();
-            let toolbar_height = toolbar.unwrap_or(0.0);
+            let fullscreen = chrome.is_none();
+            let (toolbar_height, status_height) = chrome.unwrap_or_default();
             if let Some(image) = image {
                 if self
                     .uploaded
@@ -181,7 +182,7 @@ impl Renderer {
             } else {
                 (
                     toolbar_height,
-                    (size.height - STATUS * dpi).max(toolbar_height),
+                    (size.height - status_height).max(toolbar_height),
                 )
             };
             self.target.BeginDraw();
@@ -277,7 +278,7 @@ impl Renderer {
                     status,
                     rect(
                         18.0 * dpi,
-                        bottom + 9.0 * dpi,
+                        bottom + (status_height - 16.0 * dpi) / 2.0,
                         size.width - 18.0 * dpi,
                         size.height,
                     ),

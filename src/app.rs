@@ -73,13 +73,13 @@ const BUTTONS: &[(u16, &str, i32)] = &[
 fn toolbar_geometry(width: f32, dpi: f32) -> (f32, [RECT; 8]) {
     let left = 14.0 * dpi;
     let mut x = left;
-    let mut y = 10.0 * dpi;
+    let mut y = padding * dpi;
     let mut positions = [RECT::default(); 8];
     for (index, &(id, _, width_dip)) in BUTTONS.iter().enumerate() {
         let button_width = width_dip as f32 * dpi;
         if x > left && x + button_width > width - left {
             x = left;
-            y += 40.0 * dpi;
+            y += step * dpi;
         }
         positions[index] = RECT {
             left: x.round() as i32,
@@ -214,6 +214,8 @@ struct App {
     dpi: f32,
     buttons: Vec<(u16, HWND)>,
     font: Option<Font>,
+    photo_icons: Option<Font>,
+    photo_tooltips: Option<HWND>,
     timings: Option<Timings>,
     requested_at: Instant,
     pending_present: Option<bool>,
@@ -259,6 +261,8 @@ impl App {
             dpi: 1.0,
             buttons: Vec::new(),
             font: None,
+            photo_icons: None,
+            photo_tooltips: None,
             timings,
             requested_at: Instant::now(),
             pending_present: None,
@@ -282,12 +286,12 @@ impl App {
         let top = if self.fullscreen.is_some() {
             0.0
         } else {
-            toolbar_geometry(b.right as f32, self.dpi).0
+            toolbar_geometry(b.right as f32, self.dpi, self.video.is_none()).0
         };
         let bottom = if self.fullscreen.is_some() {
             b.bottom as f32
         } else {
-            b.bottom as f32 - STATUS * self.dpi
+            b.bottom as f32 - self.status_height() * self.dpi
         };
         (b.right as f32, (bottom - top).max(1.0), top)
     }
@@ -396,7 +400,7 @@ impl App {
 
     fn create_buttons(&mut self) -> windows::core::Result<()> {
         unsafe {
-            for &(id, label, _) in BUTTONS {
+            for &(id, label, _, _, _) in BUTTONS {
                 let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 let button = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
@@ -422,6 +426,18 @@ impl App {
                 self.buttons.push((id, button));
             }
             self.buttons.extend(photo_ui::create(self.hwnd)?);
+            let tips = photo_ui::tooltips(
+                self.hwnd,
+                self.buttons.iter().filter_map(|&(id, button)| {
+                    let label = match id {
+                        PREVIOUS => w!("Previous photo (Left arrow)"),
+                        NEXT => w!("Next photo (Right arrow)"),
+                        _ => BUTTONS.iter().find(|entry| entry.0 == id)?.3,
+                    };
+                    Some((button, label))
+                }),
+            )?;
+            self.photo_tooltips = Some(tips);
             self.set_font();
             self.layout();
             self.update_buttons();
@@ -465,8 +481,12 @@ impl App {
     }
 
     fn layout(&mut self) {
-        let (_, positions) = toolbar_geometry(self.bounds().right as f32, self.dpi);
+        let photo = self.video.is_none();
+        let (_, positions) = toolbar_geometry(self.bounds().right as f32, self.dpi, photo);
         unsafe {
+            if let Some(tips) = self.photo_tooltips {
+                photo_ui::activate_tooltips(tips, photo);
+            }
             for (&(id, button), r) in self.buttons.iter().zip(positions) {
                 if matches!(id, HDR | FULLSCREEN) && GetParent(button).ok() != Some(self.hwnd) {
                     continue;
@@ -1242,10 +1262,13 @@ impl App {
             let dc = BeginPaint(self.hwnd, &mut paint);
             let b = self.bounds();
             let status = self.status();
-            let toolbar = self
-                .fullscreen
-                .is_none()
-                .then(|| toolbar_geometry(b.right as f32, self.dpi).0);
+            let photo = self.video.is_none();
+            let chrome = self.fullscreen.is_none().then(|| {
+                (
+                    toolbar_geometry(b.right as f32, self.dpi, photo).0,
+                    self.status_height() * self.dpi,
+                )
+            });
             if b.right <= 0 || b.bottom <= 0 {
                 let _ = EndPaint(self.hwnd, &paint);
                 return;
@@ -1277,7 +1300,7 @@ impl App {
                     &self.view,
                     &status,
                     self.error.as_deref(),
-                    toolbar,
+                    chrome,
                     self.dpi,
                 )
             })();
@@ -1341,7 +1364,12 @@ fn rgb(value: u32) -> COLORREF {
     COLORREF(((value & 255) << 16) | (value & 0xff00) | ((value >> 16) & 255))
 }
 
-unsafe fn draw_button(item: &DRAWITEMSTRUCT, font: Option<HFONT>) {
+unsafe fn draw_button(
+    item: &DRAWITEMSTRUCT,
+    font: Option<HFONT>,
+    photo: bool,
+    icon: Option<(u16, HFONT)>,
+) {
     unsafe {
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
@@ -1360,7 +1388,12 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, font: Option<HFONT>) {
         SetBkMode(item.hDC, TRANSPARENT);
         SetTextColor(item.hDC, rgb(if disabled { 0x626670 } else { 0xe2e4e9 }));
         let mut text = [0u16; 64];
-        let length = GetWindowTextW(item.hwndItem, &mut text);
+        let length = if let Some((glyph, _)) = icon {
+            text[0] = glyph;
+            1
+        } else {
+            GetWindowTextW(item.hwndItem, &mut text)
+        };
         let mut r = item.rcItem;
         DrawTextW(
             item.hDC,
@@ -1522,10 +1555,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 };
                 return LRESULT(0);
             }
+            WM_CTLCOLORBTN | WM_CTLCOLORSTATIC
+                if app.video.is_none() && GetDlgCtrlID(HWND(lp.0 as _)) == i32::from(HDR) =>
+            {
+                let dc = HDC(wp.0 as _);
+                let background = rgb(0x191a1d);
+                SetBkColor(dc, background);
+                SetTextColor(dc, rgb(if app.hdr_enabled { 0xa1dcfb } else { 0xe2e4e9 }));
+                SetDCBrushColor(dc, background);
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
             WM_DRAWITEM if lp.0 != 0 => {
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                let photo = app.video.is_none();
                 if matches!(item.CtlID as u16, PREVIOUS | NEXT) {
-                    photo_ui::draw(item);
+                    photo_ui::draw(item, photo);
                 } else {
                     draw_button(item, app.font.as_ref().map(|font| font.0));
                 }
@@ -1902,7 +1946,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(toolbar_geometry(1100.0, 1.0).0, TOOLBAR);
-        assert!(toolbar_geometry(1024.0, 2.0).0 > TOOLBAR * 2.0);
+        assert_eq!(toolbar_geometry(1100.0, 1.0, false).0, TOOLBAR);
+        assert!(toolbar_geometry(1024.0, 2.0, false).0 > TOOLBAR * 2.0);
+        assert!(toolbar_geometry(340.0, 1.0, true).0 < TOOLBAR);
     }
 }

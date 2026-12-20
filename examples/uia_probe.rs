@@ -20,14 +20,16 @@ fn inspect(hwnd: HWND, invoke_fit: bool) -> Result<()> {
         let walker = automation.ControlViewWalker()?;
         let mut element = walker.GetFirstChildElement(&root).ok();
         let expected = [
-            "Open",
-            "Previous",
-            "Next",
-            "Fit",
-            "100%",
-            "Rotate",
-            "Full screen",
-            "Help",
+            (100, "Open"),
+            (101, "Previous"),
+            (102, "Next"),
+            (103, "Fit"),
+            (104, "100%"),
+            (105, "Rotate right"),
+            (106, "Full screen"),
+            (107, "Help"),
+            (132, "Rotate left"),
+            (146, "HDR"),
         ];
         let mut found = 0usize;
         while let Some(current) = element {
@@ -36,7 +38,7 @@ fn inspect(hwnd: HWND, invoke_fit: bool) -> Result<()> {
                 .to_string()
                 .parse::<usize>()
                 .unwrap_or(0);
-            if (100..108).contains(&id) {
+            if let Some(index) = expected.iter().position(|(expected, _)| *expected == id) {
                 let name = current.CurrentName()?.to_string();
                 let kind = current.CurrentControlType()?;
                 println!("CONTROL {id} {name} type={}", kind.0);
@@ -46,8 +48,17 @@ fn inspect(hwnd: HWND, invoke_fit: bool) -> Result<()> {
                         "Control is not a correctly named UIA button",
                     ));
                 }
-                let invoke: IUIAutomationInvokePattern =
-                    current.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                if id == 146 {
+                    let toggle: IUIAutomationTogglePattern =
+                        current.GetCurrentPatternAs(UIA_TogglePatternId)?;
+                    toggle.CurrentToggleState()?;
+                } else {
+                    let invoke: IUIAutomationInvokePattern =
+                        current.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                    if id == 103 && invoke_fit {
+                        invoke.Invoke()?;
+                    }
+                }
                 if current.CurrentIsEnabled()?.as_bool()
                     && !current.CurrentIsKeyboardFocusable()?.as_bool()
                 {
@@ -56,17 +67,14 @@ fn inspect(hwnd: HWND, invoke_fit: bool) -> Result<()> {
                         "Enabled button cannot receive keyboard focus",
                     ));
                 }
-                if id == 103 && invoke_fit {
-                    invoke.Invoke()?;
-                }
-                found |= 1 << (id - 100);
+                found |= 1 << index;
             }
             element = walker.GetNextSiblingElement(&current).ok();
         }
-        if found != 255 {
+        if found != (1 << expected.len()) - 1 {
             return Err(Error::new(
                 E_FAIL,
-                "The eight toolbar buttons were not all exposed",
+                "Not all named photo controls were exposed",
             ));
         }
         println!("FOTO_UIA_PASS");

@@ -28,7 +28,7 @@ Drop a photo or video into the window, press **Ctrl+O**, or drop it onto `foto.e
 .\foto.exe "C:\Pictures\photo.jpg"
 ```
 
-Foto finds other recognised media in the same folder, in Explorer-style numeric order. Use the arrows at the viewing area's edges to browse. Rotation changes only the view.
+Foto finds other recognised media in the same folder, in Explorer-style numeric order. Use the arrows at the viewing area's edges to browse. The photo toolbar keeps the image in view; hover over a control to see its name and shortcut. Rotation changes only the view. Full screen hides the toolbar and photo details; press **Escape** to bring them back.
 
 | Control | Action |
 | --- | --- |
