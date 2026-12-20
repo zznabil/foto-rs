@@ -44,7 +44,7 @@ def main():
     exe=evidence/'foto.exe'
     assert checks['verdict']=='PASS' and not checks['tracked_tree_dirty']
     assert checks['source_commit']==source_commit and checks['exe_sha256']==digest(exe)
-    expected={'format','clippy','unit','release-build','uia-build','fixtures','defender','portable','version-info','smoke','stress','malformed','source-integrity'}
+    expected={'format','clippy','unit','release-build','uia-build','fixtures','defender','portable','version-info','smoke','control-and-media','stress','malformed','source-integrity'}
     assert {g['id'] for g in checks['gates']}==expected and all(g['verdict']=='PASS' for g in checks['gates'])
     for name in ['smoke','stress','malformed','defender']:
         report=json.loads((evidence/f'reports/{name}.json').read_text(encoding='utf-8'))
@@ -60,7 +60,7 @@ def main():
     stage.mkdir(parents=True)
     vendor=stage/'vendor'
     subprocess.run(['cargo','vendor','--locked','--versioned-dirs',str(vendor)],cwd=ROOT,check=True)
-    notices={}
+    notices={'licenses/renodx.txt': (ROOT/'assets/licenses/renodx.txt').read_bytes()}
     packages=[]
     identities={p['id']:'SPDXRef-'+p['name']+'-'+p['version'] for p in metadata['packages']}
     for package in metadata['packages']:
@@ -74,8 +74,15 @@ def main():
         if package['source']:
             directory=Path(package['manifest_path']).parent
             found=[p for p in directory.iterdir() if p.is_file() and p.name.lower().startswith(('license','copying','notice','copyright'))]
+            if name == 'sk-vpx-sys':
+                # The published crate omits the workspace's wrapper licence texts.
+                wrapper_notices=ROOT/'assets/licenses'/f'{name}-{release}'
+                for filename in ('LICENSE-APACHE', 'LICENSE-MIT'):
+                    notices[f'licenses/cargo/{name}-{release}/{filename}']=(wrapper_notices/filename).read_bytes()
+                found.extend(directory/'libvpx'/filename for filename in ('LICENSE', 'PATENTS'))
             assert found, f'Missing upstream notices for {name}'
-            for path in found:notices[f'licenses/cargo/{name}-{release}/{path.name}']=path.read_bytes()
+            for path in found:
+                notices[f'licenses/cargo/{name}-{release}/{path.relative_to(directory).as_posix()}']=path.read_bytes()
     root_id=identities[metadata['resolve']['root']]
     relationships=[{'spdxElementId':'SPDXRef-DOCUMENT','relationshipType':'DESCRIBES','relatedSpdxElement':root_id}]
     for node in metadata['resolve']['nodes']:
@@ -110,10 +117,11 @@ def main():
               'COPYRIGHT':(ROOT/'COPYRIGHT').read_bytes(),'THIRD_PARTY.md':(ROOT/'THIRD_PARTY.md').read_bytes(),
               'build-info.json':(json.dumps(build,indent=2)+'\n').encode(),
               'sbom.spdx.json':(json.dumps(sbom,indent=2)+'\n').encode(),**notices}
-    portable['README.txt']=f'''Foto {version} - portable Windows x64 photo viewer
+    portable['README.txt']=f'''Foto {version} - portable Windows x64 media viewer
 
-Run foto.exe. Drop a photo into the window or press Ctrl+O.
-Left/Right: browse. Wheel: zoom. Drag: pan. R: rotate. 0: fit. 1: actual pixels.
+Run foto.exe. Drop a photo or video into the window or press Ctrl+O.
+Page Up/Down: browse. In photos, wheel zooms and drag pans. R/Shift+R: rotate.
+In video, Space/K: play or pause; J/L: seek. H: HDR when supported.
 F11: full screen. Escape: leave full screen or close. F1: help.
 Photos are read only. No installation or separate VC++ runtime is required.
 

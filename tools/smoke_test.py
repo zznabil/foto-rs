@@ -93,7 +93,7 @@ def file_picker(pid, owner):
     ready = []
     for dialog in windows(pid, "#32770"):
         cancel = get_item(dialog, 2)
-        if (owner_window(dialog, 4) == owner and text(dialog) == "Open a photo"
+        if (owner_window(dialog, 4) == owner and text(dialog) == "Open a photo or video"
                 and visible(dialog) and enabled(dialog)
                 and cancel and visible(cancel) and enabled(cancel)):
             ready.append(dialog)
@@ -177,7 +177,7 @@ def pixel_corners(hwnd, rotated=False):
     rect = W.RECT()
     assert get_rect(hwnd, C.byref(rect))
     dpi = get_dpi(hwnd) / 96
-    top, height = 52 * dpi, rect.bottom - 86 * dpi
+    top, height = 40 * dpi, rect.bottom - 64 * dpi
     iw, ih = (4000, 6000) if rotated else (6000, 4000)
     scale = min(rect.right / iw, height / ih, 1)
     left, upper = (rect.right - iw * scale) / 2, top + (height - ih * scale) / 2
@@ -228,9 +228,11 @@ def main():
         time.sleep(0.15)
         pixel_corners(hwnd)
         checks.append("24 MP image rendered with correct corner pixels")
-        assert [text(get_item(hwnd, i)) for i in range(100, 108)] == [
-            "Open", "Previous", "Next", "Fit", "100%", "Rotate", "Full screen", "Help"]
-        checks.append("eight labelled native toolbar buttons")
+        captions = {100: "Open", 101: "Previous", 102: "Next", 103: "Fit",
+                    104: "100%", 105: "Rotate right", 106: "Full screen",
+                    107: "Help", 132: "Rotate left", 146: "HDR"}
+        assert {ident: text(get_item(hwnd, ident)) for ident in captions} == captions
+        checks.append("eight labelled toolbar buttons and two labelled viewport controls")
         time.sleep(0.5)
         key(hwnd, 0x27)
         second = wait(lambda: events(log, "image")[1:] or None, "next image")[0]

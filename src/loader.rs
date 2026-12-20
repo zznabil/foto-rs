@@ -122,18 +122,19 @@ impl Cache {
 
     fn insert(&mut self, path: PathBuf, image: Arc<Image>) {
         if let Some(index) = self.entries.iter().position(|(p, _)| *p == path) {
-            self.bytes -= self.entries.remove(index).unwrap().1.pixels.len();
+            self.bytes -= self.entries.remove(index).unwrap().1.byte_size();
         }
-        if image.pixels.len() > self.limit {
+        let bytes = image.byte_size();
+        if bytes > self.limit {
             return;
         }
-        while self.bytes + image.pixels.len() > self.limit || self.entries.len() >= CACHE_ITEMS {
+        while self.bytes + bytes > self.limit || self.entries.len() >= CACHE_ITEMS {
             let Some((_, old)) = self.entries.pop_front() else {
                 break;
             };
-            self.bytes -= old.pixels.len();
+            self.bytes -= old.byte_size();
         }
-        self.bytes += image.pixels.len();
+        self.bytes += bytes;
         self.entries.push_back((path, image));
     }
     fn clear(&mut self) {
@@ -219,11 +220,12 @@ impl Loader {
         }
         let image = cache.select(&path, if scan { None } else { previous });
         drop(cache);
+        let decode = image.is_none() && !crate::formats::is_video(&path);
         self.shared.foreground.set(Request {
             generation,
             path,
             scan,
-            decode: image.is_none(),
+            decode,
         });
         (generation, image)
     }
@@ -291,7 +293,8 @@ fn prefetch(shared: Arc<Shared>) {
             if !shared.current(job.generation) {
                 break;
             }
-            if shared.cache.lock().unwrap().get(&path).is_some() {
+            if crate::formats::is_video(&path) || shared.cache.lock().unwrap().get(&path).is_some()
+            {
                 continue;
             }
             if let Ok(image) = decoder.load(&path) {
@@ -311,7 +314,9 @@ fn scan_directory(path: &Path, current: impl Fn() -> bool) -> Result<Vec<PathBuf
             return Ok(Vec::new());
         }
         let Ok(entry) = entry else { continue };
-        if supported(&entry.path()) && entry.file_type().is_ok_and(|t| t.is_file()) {
+        if crate::formats::route(&entry.path()).is_some()
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
             files.push(entry.path());
         }
     }
@@ -351,28 +356,6 @@ fn scan_directory(path: &Path, current: impl Fn() -> bool) -> Result<Vec<PathBuf
     Ok(keyed.into_iter().map(|(_, p)| p).collect())
 }
 
-fn supported(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "jpg"
-                | "jpeg"
-                | "jfif"
-                | "png"
-                | "bmp"
-                | "gif"
-                | "tif"
-                | "tiff"
-                | "ico"
-                | "wdp"
-                | "jxr"
-                | "heic"
-                | "heif"
-                | "webp"
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +365,7 @@ mod tests {
             width: 1,
             height: 1,
             original: (1, 1),
+            animation: None,
         })
     }
 
@@ -501,6 +485,7 @@ mod cache_state_model_assurance {
             width,
             height: 1,
             original: (width, 1),
+            animation: None,
         })
     }
 

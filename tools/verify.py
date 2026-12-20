@@ -61,6 +61,7 @@ def main():
         run('version-info',[sys.executable,'tools/check_version.py',str(exe),'--version',version],'VERSION_METADATA_PASS')
         run('smoke',[sys.executable,'tools/smoke_test.py','--exe',str(exe),'--runs','10'],'FOTO_SMOKE_PASS')
         shutil.copyfile(ROOT/'artifacts/verification.json',output/'reports/smoke.json')
+        run('control-and-media',[sys.executable,'tools/control_test.py','--exe',str(exe)],'FOTO_CONTROL_PASS')
         stress = run('stress',[sys.executable,'tools/stress_test.py','--exe',str(exe)],'FOTO_STRESS_PASS')
         malformed = run('malformed',[sys.executable,'tools/malformed_test.py','--exe',str(exe),'--samples','200'],'FOTO_MALFORMED_PASS')
         for label, text in [('stress',stress),('malformed',malformed)]:
