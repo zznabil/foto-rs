@@ -74,9 +74,13 @@ def main():
         if package['source']:
             directory=Path(package['manifest_path']).parent
             found=[p for p in directory.iterdir() if p.is_file() and p.name.lower().startswith(('license','copying','notice','copyright'))]
-            assert found, f'Missing upstream notices for {name}'
             if name == 'sk-vpx-sys':
+                # The published crate omits the workspace's wrapper licence texts.
+                wrapper_notices=ROOT/'assets/licenses'/f'{name}-{release}'
+                for filename in ('LICENSE-APACHE', 'LICENSE-MIT'):
+                    notices[f'licenses/cargo/{name}-{release}/{filename}']=(wrapper_notices/filename).read_bytes()
                 found.extend(directory/'libvpx'/filename for filename in ('LICENSE', 'PATENTS'))
+            assert found, f'Missing upstream notices for {name}'
             for path in found:
                 notices[f'licenses/cargo/{name}-{release}/{path.relative_to(directory).as_posix()}']=path.read_bytes()
     root_id=identities[metadata['resolve']['root']]
