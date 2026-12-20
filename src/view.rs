@@ -14,7 +14,7 @@ impl View {
     }
 
     pub fn dimensions(&self, width: u32, height: u32) -> (f32, f32) {
-        if self.turns % 2 == 0 {
+        if self.turns.is_multiple_of(2) {
             (width as f32, height as f32)
         } else {
             (height as f32, width as f32)

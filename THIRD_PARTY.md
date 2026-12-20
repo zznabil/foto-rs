@@ -2,6 +2,8 @@
 
 Foto is GPL-3.0-or-later. Its Windows API bindings use their upstream MIT licenses. The Rust standard library and its bundled components retain their upstream licenses.
 
+Foto uses resvg and tiny-skia for local SVG rasterisation and image-webp for local WebP decoding. Their permissive licences and those of their dependencies are included in the release notices. The HDR shader adapts RenoDX's inverse Reinhard operator under the [MIT licence](assets/licenses/renodx.txt); the portable ZIP includes this notice.
+
 Release packages include the resolved Cargo dependency inventory, package license texts, and the Rust toolchain's complete library copyright notices. Build-time proc-macro packages are identified as dependencies rather than claimed to be runtime DLLs. Windows system DLLs are supplied by Windows and are not redistributed in the package.
 
 Pillow generates synthetic test inputs only. jsonschema validates release inventories against a hash-pinned official SPDX schema. Python, Pillow, jsonschema and its dependencies, CI tools and the Rust compiler are development tools and are not shipped in foto.exe. Their installation terms remain with their upstream projects.

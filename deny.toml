@@ -8,6 +8,12 @@ yanked = "deny"
 [licenses]
 allow = ["GPL-3.0-or-later", "MIT", "Apache-2.0", "Unicode-3.0"]
 confidence-threshold = 0.95
+exceptions = [
+    { allow = ["BSD-2-Clause"], crate = "arrayref" },
+    { allow = ["BSD-3-Clause"], crate = "sk-vpx-sys" },
+    { allow = ["BSD-3-Clause"], crate = "tiny-skia" },
+    { allow = ["BSD-3-Clause"], crate = "tiny-skia-path" },
+]
 
 [bans]
 multiple-versions = "deny"

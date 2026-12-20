@@ -72,7 +72,7 @@ class PickerReadinessTests(unittest.TestCase):
         self.owned.append(hwnd)
         return hwnd
 
-    def dialog(self, owner=None, title="Open a photo", cancel=True):
+    def dialog(self, owner=None, title="Open a photo or video", cancel=True):
         template = s.C.create_string_buffer(
             struct.pack(
                 "<IIHhhhhHHH", 0x80C00000, 0x08000080, 0, -32000, -32000, 8, 8, 0, 0, 0

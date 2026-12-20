@@ -2,10 +2,18 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod automation;
 mod decode;
+mod formats;
 mod graphics;
+mod hdr;
 mod loader;
+mod photo_ui;
+mod player_ui;
+mod svg;
+mod video;
 mod view;
+mod webp;
 
 fn main() {
     if let Err(error) = app::run() {

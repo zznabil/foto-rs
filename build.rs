@@ -4,6 +4,8 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/hdr.hlsl");
+    println!("cargo:rerun-if-env-changed=FXC");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -67,7 +69,7 @@ END
     }
     compilers.push(PathBuf::from("rc.exe"));
     for compiler in compilers {
-        if let Ok(result) = Command::new(compiler)
+        if let Ok(result) = Command::new(&compiler)
             .args(["/nologo", "/fo"])
             .arg(&resource)
             .arg(&script)
@@ -75,6 +77,7 @@ END
         {
             if result.status.success() {
                 println!("cargo:rustc-link-arg-bin=foto={}", resource.display());
+                compile_shaders(&compiler, &output);
                 return;
             }
             panic!(
@@ -85,4 +88,35 @@ END
         }
     }
     panic!("Install the Windows SDK resource compiler (rc.exe) with the MSVC build tools");
+}
+
+fn compile_shaders(resource_compiler: &std::path::Path, output: &std::path::Path) {
+    let compiler = env::var_os("FXC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resource_compiler.with_file_name("fxc.exe"));
+    for (entry, profile, filename) in [
+        ("vs_main", "vs_5_0", "media_vs.cso"),
+        ("ps_main", "ps_5_0", "media_ps.cso"),
+    ] {
+        let result = Command::new(&compiler)
+            .args([
+                "/nologo",
+                "/Ges",
+                "/O3",
+                "/WX",
+                "/Qstrip_reflect",
+                "/Qstrip_debug",
+            ])
+            .args(["/E", entry, "/T", profile, "/Fo"])
+            .arg(output.join(filename))
+            .arg("src/hdr.hlsl")
+            .output()
+            .expect("Install the Windows SDK shader compiler (fxc.exe) or set FXC");
+        assert!(
+            result.status.success(),
+            "Shader compilation failed: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

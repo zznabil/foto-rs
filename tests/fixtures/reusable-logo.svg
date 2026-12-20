@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48" viewBox="0 0 96 48">
+  <defs>
+    <linearGradient id="badge-paint" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f42a40"/>
+      <stop offset="1" stop-color="#144be4"/>
+    </linearGradient>
+    <g id="badge">
+      <path d="M4 6 H40 Q44 6 44 10 V38 Q44 42 40 42 H4 Q0 42 0 38 V10 Q0 6 4 6 Z" fill="url(#badge-paint)" fill-opacity=".75"/>
+      <path d="M9 24 L17 32 L34 15" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </defs>
+  <use href="#badge" x="2"/>
+  <use href="#badge" x="50"/>
+</svg>

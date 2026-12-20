@@ -93,7 +93,7 @@ def file_picker(pid, owner):
     ready = []
     for dialog in windows(pid, "#32770"):
         cancel = get_item(dialog, 2)
-        if (owner_window(dialog, 4) == owner and text(dialog) == "Open a photo"
+        if (owner_window(dialog, 4) == owner and text(dialog) == "Open a photo or video"
                 and visible(dialog) and enabled(dialog)
                 and cancel and visible(cancel) and enabled(cancel)):
             ready.append(dialog)

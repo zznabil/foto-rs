@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
+    automation::{self, Action, Target},
     decode::Image,
+    formats,
     graphics::{Renderer, STATUS, TOOLBAR},
+    hdr,
     loader::{self, Event, Loader},
+    photo_ui::{self, NEXT, PREVIOUS},
+    player_ui::{self, HDR, MUTE, PLAY_PAUSE, PlayerUi, SEEK_BACK, SEEK_FORWARD},
+    video::{self, Video},
     view::View,
 };
 use std::{
-    cell::RefCell, ffi::OsString, fs::File, io::Write, mem::size_of, os::windows::ffi::OsStringExt,
-    path::PathBuf, sync::Arc, time::Instant,
+    cell::{Cell, RefCell},
+    ffi::OsString,
+    fs::File,
+    io::Write,
+    mem::size_of,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -32,8 +45,6 @@ use windows::{
 };
 
 const OPEN: u16 = 100;
-const PREVIOUS: u16 = 101;
-const NEXT: u16 = 102;
 const FIT: u16 = 103;
 const ACTUAL: u16 = 104;
 const ROTATE: u16 = 105;
@@ -44,14 +55,17 @@ const ZOOM_OUT: u16 = 109;
 const FIRST: u16 = 110;
 const LAST: u16 = 111;
 const ESCAPE: u16 = 112;
+const ROTATE_LEFT: u16 = 132;
+const VIDEO_VOLUME_UP: u16 = 134;
+const VIDEO_VOLUME_DOWN: u16 = 135;
 
 const BUTTONS: &[(u16, &str, i32)] = &[
     (OPEN, "Open", 72),
-    (PREVIOUS, "Previous", 84),
-    (NEXT, "Next", 64),
     (FIT, "Fit", 52),
     (ACTUAL, "100%", 64),
-    (ROTATE, "Rotate", 76),
+    (ROTATE_LEFT, "Rotate left", 86),
+    (ROTATE, "Rotate right", 94),
+    (HDR, "HDR", 62),
     (FULLSCREEN, "Full screen", 100),
     (HELP, "Help", 60),
 ];
@@ -73,19 +87,20 @@ fn toolbar_geometry(width: f32, dpi: f32) -> (f32, [RECT; 8]) {
             right: (x + button_width).round() as i32,
             bottom: (y + 32.0 * dpi).round() as i32,
         };
-        x += button_width + if id == OPEN || id == NEXT { 16.0 } else { 4.0 } * dpi;
+        x += button_width + if id == OPEN { 16.0 } else { 4.0 } * dpi;
     }
     ((y + 42.0 * dpi).max(TOOLBAR * dpi), positions)
 }
 
 const HELP_TEXT: PCWSTR = w!(
-    "Open a photo or drop it onto the window.\n\nCtrl+O: open\nLeft / Right or Page Up / Page Down: previous / next\nHome / End: first / last\nMouse wheel or + / -: zoom\nDrag: pan\n0: fit to window\n1: actual pixels\nR: rotate clockwise\nF11 or F: full screen\nDouble-click: toggle full screen\nEscape: leave full screen, or close\nTab / Shift+Tab: focus toolbar buttons\n\nFoto never edits your photos. GIF and TIFF display their first frame.\n\nOptional performance log:\nfoto.exe [photo] --timings path.csv"
+    "Drop a file into Foto or press Ctrl+O.\n\nPage Up / Page Down: previous / next file\nPhoto: Left / Right browse, Home / End jump, wheel or + / - zoom, drag to pan, 0 fit, 1 actual pixels, R / Shift+R rotate\nVideo: Space or K play/pause, Left / Right or J / L seek, Home / End first/last frame, Up / Down volume, M mute\nH: HDR enhancement\nF11 or F / double-click: full screen\nEscape: leave full screen, or close\nTab / Shift+Tab: focus controls\n\nFoto never edits your files. GIF plays automatically; TIFF and WebP show their first frame.\n\nOptional performance log:\nfoto.exe [file] --timings path.csv"
 );
 
 struct Options {
     photo: Option<PathBuf>,
     timings: Option<PathBuf>,
     help: bool,
+    control: Option<automation::Mode>,
 }
 
 fn options() -> Result<Options, String> {
@@ -93,6 +108,7 @@ fn options() -> Result<Options, String> {
         photo: None,
         timings: None,
         help: false,
+        control: None,
     };
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -102,12 +118,21 @@ fn options() -> Result<Options, String> {
                     .ok_or("--timings requires an output file")?
                     .into(),
             );
+        } else if arg == "--control" || arg == "--mcp" {
+            if result.control.is_some() {
+                return Err("Choose exactly one automation protocol.".into());
+            }
+            result.control = Some(if arg == "--mcp" {
+                automation::Mode::Mcp
+            } else {
+                automation::Mode::Control
+            });
         } else if arg == "--help" || arg == "-h" {
             result.help = true;
         } else if result.photo.is_none() {
             result.photo = Some(arg.into());
         } else {
-            return Err("Use: foto.exe [photo] [--timings path.csv]".into());
+            return Err("Use: foto.exe [file] [--timings path.csv] [--control | --mcp]".into());
         }
     }
     Ok(result)
@@ -158,8 +183,22 @@ impl Drop for WindowGuard {
 struct App {
     hwnd: HWND,
     loader: Option<Loader>,
+    control: Option<std::sync::mpsc::Receiver<automation::Command>>,
     renderer: Option<Renderer>,
     image: Option<Arc<Image>>,
+    video: Option<Video>,
+    hdr: Option<hdr::Surface>,
+    hdr_enabled: bool,
+    hdr_notice: Option<String>,
+    player_ui: Option<PlayerUi>,
+    video_timer: Option<usize>,
+    animation_timer: Option<usize>,
+    animation_frame: usize,
+    animation_plays: u32,
+    animation_finished: bool,
+    next_timer: usize,
+    video_volume: f64,
+    video_muted: bool,
     files: Vec<PathBuf>,
     index: usize,
     generation: u64,
@@ -178,6 +217,9 @@ struct App {
     timings: Option<Timings>,
     requested_at: Instant,
     pending_present: Option<bool>,
+    render_revision: Cell<u64>,
+    presented_revision: Option<u64>,
+    render_error: Option<String>,
     window_title: String,
 }
 
@@ -186,8 +228,22 @@ impl App {
         Self {
             hwnd: HWND::default(),
             loader: None,
+            control: None,
             renderer: None,
             image: None,
+            video: None,
+            hdr: None,
+            hdr_enabled: false,
+            hdr_notice: None,
+            player_ui: None,
+            video_timer: None,
+            animation_timer: None,
+            animation_frame: 0,
+            animation_plays: 0,
+            animation_finished: false,
+            next_timer: 0,
+            video_volume: 1.0,
+            video_muted: false,
             files: Vec::new(),
             index: 0,
             generation: 0,
@@ -206,6 +262,9 @@ impl App {
             timings,
             requested_at: Instant::now(),
             pending_present: None,
+            render_revision: Cell::new(0),
+            presented_revision: None,
+            render_error: None,
             window_title: String::new(),
         }
     }
@@ -234,13 +293,19 @@ impl App {
     }
 
     fn invalidate(&self) {
+        self.render_revision
+            .set(self.render_revision.get().wrapping_add(1));
+        self.invalidate_window();
+    }
+
+    fn invalidate_window(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
     fn status(&self) -> String {
-        if let Some(error) = &self.folder_error {
+        if let Some(error) = self.hdr_notice.as_ref().or(self.folder_error.as_ref()) {
             return error.clone();
         }
         if self.files.is_empty() {
@@ -252,10 +317,14 @@ impl App {
             format!("{} / {}", self.index + 1, self.files.len())
         };
         if self.loading {
-            return format!("{count}     Opening photo…");
+            return format!("{count}     Opening file…");
         }
         if self.error.is_some() {
-            return format!("{count}     Cannot open this file · Try the next photo or Ctrl+O");
+            return format!("{count}     Cannot open this file · Try the next file or Ctrl+O");
+        }
+        if let Some(video) = &self.video {
+            let state = if video.paused() { "Paused" } else { "Playing" };
+            return format!("{count}     {state} · Space/K: play/pause · J/L: seek · M: mute");
         }
         if let Some(image) = &self.image {
             let area = self.area();
@@ -302,11 +371,23 @@ impl App {
                 let enabled = match id {
                     PREVIOUS => self.index > 0 && !self.browsing,
                     NEXT => self.index + 1 < self.files.len() && !self.browsing,
-                    FIT | ACTUAL | ROTATE => {
+                    FIT | ACTUAL | ROTATE | ROTATE_LEFT => {
                         self.image.is_some() && !self.loading && self.error.is_none()
+                    }
+                    HDR => {
+                        self.video.is_some()
+                            || (self.image.is_some() && !self.loading && self.error.is_none())
                     }
                     _ => true,
                 };
+                if id == HDR {
+                    SendMessageW(
+                        button,
+                        BM_SETCHECK,
+                        Some(WPARAM(usize::from(self.hdr_enabled))),
+                        None,
+                    );
+                }
                 let _ = EnableWindow(button, enabled);
                 let _ = InvalidateRect(Some(button), None, false);
             }
@@ -321,7 +402,14 @@ impl App {
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     PCWSTR(wide.as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | WINDOW_STYLE(if id == HDR {
+                            BS_AUTOCHECKBOX
+                        } else {
+                            BS_OWNERDRAW
+                        } as u32),
                     0,
                     0,
                     0,
@@ -333,6 +421,7 @@ impl App {
                 )?;
                 self.buttons.push((id, button));
             }
+            self.buttons.extend(photo_ui::create(self.hwnd)?);
             self.set_font();
             self.layout();
             self.update_buttons();
@@ -367,6 +456,9 @@ impl App {
                         Some(LPARAM(1)),
                     );
                 }
+                if let Some(ui) = &self.player_ui {
+                    ui.set_font(font);
+                }
                 self.font = Some(Font(font));
             }
         }
@@ -375,10 +467,16 @@ impl App {
     fn layout(&mut self) {
         let (_, positions) = toolbar_geometry(self.bounds().right as f32, self.dpi);
         unsafe {
-            for (&(_, button), r) in self.buttons.iter().zip(positions) {
+            for (&(id, button), r) in self.buttons.iter().zip(positions) {
+                if matches!(id, HDR | FULLSCREEN) && GetParent(button).ok() != Some(self.hwnd) {
+                    continue;
+                }
                 let _ = ShowWindow(
                     button,
-                    if self.fullscreen.is_some() {
+                    if self.fullscreen.is_some()
+                        || (self.video.is_some()
+                            && matches!(id, FIT | ACTUAL | ROTATE | ROTATE_LEFT))
+                    {
                         SW_HIDE
                     } else {
                         SW_SHOWNA
@@ -396,7 +494,266 @@ impl App {
             }
         }
         self.clamp_pan();
+        self.layout_media();
+        self.layout_edges();
         self.invalidate();
+    }
+
+    fn viewport_rect(&self) -> RECT {
+        let (width, height, top) = self.area();
+        RECT {
+            left: 0,
+            top: top.round() as i32,
+            right: width.round() as i32,
+            bottom: (top + height).round() as i32,
+        }
+    }
+
+    fn layout_edges(&self) {
+        if self.buttons.len() > BUTTONS.len() {
+            photo_ui::layout(
+                &self.buttons[BUTTONS.len()..],
+                self.viewport_rect(),
+                self.dpi,
+                self.files.len() > 1,
+            );
+        }
+    }
+
+    fn layout_media(&mut self) {
+        let viewport = self.viewport_rect();
+        let (w, h) = (viewport.right, viewport.bottom - viewport.top);
+        let resized = if let Some(video) = &mut self.video {
+            video.resize(0, viewport.top, w, h)
+        } else if let Some(surface) = &mut self.hdr {
+            surface
+                .resize(0, viewport.top, w, h)
+                .map_err(|e| format!("Cannot size photo output: {e}"))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = resized {
+            self.media_error(error);
+        }
+        if let Some(ui) = &mut self.player_ui {
+            if self.video.is_some() {
+                if let Err(error) = ui.layout(viewport, self.dpi, self.fullscreen.is_some()) {
+                    self.media_error(format!("Cannot layout playback controls: {error}"));
+                }
+            } else {
+                ui.deactivate();
+            }
+        }
+        self.sync_video_timer();
+    }
+
+    fn media_error(&mut self, error: String) {
+        self.video = None;
+        self.stop_animation_timer();
+        self.hdr = None;
+        self.hdr_enabled = false;
+        self.image = None;
+        self.loading = false;
+        self.pending_present = None;
+        self.error = Some(error);
+        if let Some(ui) = &self.player_ui {
+            ui.deactivate();
+        }
+        self.layout();
+        if let Some(timings) = &mut self.timings {
+            timings.record("error", self.requested_at, false, None);
+        }
+        self.sync_video_timer();
+    }
+
+    fn set_hdr(&mut self, enabled: bool) -> Result<(), String> {
+        if let Some(video) = &mut self.video {
+            video.set_hdr(enabled)?;
+        } else if let Some(surface) = &mut self.hdr {
+            surface.set_hdr(enabled, self.hwnd)?;
+        } else if enabled && self.image.is_some() && !self.loading {
+            let mut surface = hdr::Surface::new(self.hwnd)
+                .map_err(|e| format!("Cannot create HDR output: {e}"))?;
+            surface.set_hdr(true, self.hwnd)?;
+            self.hdr = Some(surface);
+            self.layout_media();
+        } else if enabled {
+            return Err("Open a photo or video first.".into());
+        }
+        self.hdr_enabled = enabled;
+        self.hdr_notice = None;
+        Ok(())
+    }
+
+    fn ensure_player(&mut self) -> windows::core::Result<()> {
+        if self.player_ui.is_none() {
+            let button = |command| {
+                self.buttons
+                    .iter()
+                    .find_map(|&(id, button)| (id == command).then_some(button))
+                    .expect("native toolbar")
+            };
+            self.player_ui = Some(PlayerUi::new(
+                self.hwnd,
+                button(HDR),
+                button(FULLSCREEN),
+                self.font.as_ref().map_or(HFONT::default(), |font| font.0),
+            )?);
+        }
+        self.player_ui.as_mut().unwrap().reset(self.generation);
+        Ok(())
+    }
+
+    fn start_timer(&mut self, delay: u32) -> Option<usize> {
+        self.next_timer = self.next_timer.checked_add(1)?;
+        let timer = unsafe { SetTimer(Some(self.hwnd), self.next_timer, delay, None) };
+        (timer != 0).then_some(timer)
+    }
+
+    fn stop_animation_timer(&mut self) {
+        if let Some(id) = self.animation_timer.take() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), id);
+            }
+        }
+    }
+
+    fn set_image(&mut self, image: Arc<Image>) {
+        self.image = Some(image);
+        self.view.reset();
+        self.animation_frame = 0;
+        self.animation_plays = 0;
+        self.animation_finished = false;
+        if (self.hdr_enabled || self.hdr.is_some())
+            && let Err(error) = self.set_hdr(self.hdr_enabled)
+        {
+            let _ = self.set_hdr(false);
+            self.hdr_notice = Some(error);
+        }
+        self.sync_animation_timer();
+    }
+
+    fn animation_image(&self) -> Option<&Arc<Image>> {
+        self.image.as_ref().map(|image| {
+            if self.animation_frame == 0 {
+                image
+            } else {
+                &image
+                    .animation
+                    .as_ref()
+                    .expect("non-first animation frame")
+                    .frames[self.animation_frame - 1]
+            }
+        })
+    }
+
+    fn sync_animation_timer(&mut self) {
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+            self.stop_animation_timer();
+        } else if self.animation_timer.is_none()
+            && !self.animation_finished
+            && !self.loading
+            && let Some(animation) = self
+                .image
+                .as_ref()
+                .and_then(|image| image.animation.as_deref())
+        {
+            self.animation_timer = self.start_timer(animation.delays_ms[self.animation_frame]);
+            if self.animation_timer.is_none() {
+                self.media_error("Windows could not schedule GIF playback.".into());
+            }
+        }
+    }
+
+    fn advance_animation(&mut self) {
+        self.stop_animation_timer();
+        let Some(animation) = self
+            .image
+            .as_ref()
+            .and_then(|image| image.animation.as_deref())
+        else {
+            return;
+        };
+        if self.animation_frame < animation.frames.len() {
+            self.animation_frame += 1;
+        } else {
+            self.animation_plays = self.animation_plays.saturating_add(1);
+            if animation
+                .plays
+                .is_some_and(|plays| self.animation_plays >= plays)
+            {
+                self.animation_finished = true;
+                return;
+            }
+            self.animation_frame = 0;
+        }
+        self.sync_animation_timer();
+        self.invalidate();
+    }
+
+    fn sync_video_timer(&mut self) {
+        let needed = self.video.as_ref().is_some_and(Video::needs_tick)
+            && !unsafe { IsIconic(self.hwnd) }.as_bool();
+        if !needed {
+            if let Some(id) = self.video_timer.take() {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), id);
+                }
+            }
+        } else if self.video_timer.is_none() {
+            self.video_timer = self.start_timer(15);
+            if self.video_timer.is_none() {
+                self.media_error("Windows could not schedule video playback.".into());
+            }
+        }
+    }
+
+    fn video_changed(&mut self, force: bool) {
+        let Some(video) = &mut self.video else { return };
+        let result = match video.error() {
+            Some(error) => Err(error),
+            None => video.tick(force),
+        };
+        match result {
+            Ok(true) => {
+                self.hdr = None;
+                if self.presented_revision != Some(self.render_revision.get()) {
+                    self.invalidate_window();
+                }
+                if self.loading {
+                    self.loading = false;
+                    self.update_title();
+                    self.update_buttons();
+                    if let Some(timings) = &mut self.timings {
+                        timings.record("video_ready", self.requested_at, false, None);
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.media_error(error);
+                self.update_title();
+                self.update_buttons();
+            }
+        }
+        if let (Some(video), Some(ui)) = (&self.video, &mut self.player_ui) {
+            if ui.due(force) {
+                ui.update(
+                    video.timeline(),
+                    video.paused(),
+                    video.muted(),
+                    video.volume(),
+                    video.seeking(),
+                );
+            }
+            if force {
+                ui.set_notice(self.hdr_notice.as_deref().or(self.folder_error.as_deref()));
+            }
+        }
+        self.sync_video_timer();
+        if force {
+            self.invalidate();
+        }
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -411,6 +768,7 @@ impl App {
         let Some(path) = self.files.get(self.index).cloned() else {
             return;
         };
+        self.stop_animation_timer();
         let Some(loader) = &self.loader else { return };
         self.requested_at = Instant::now();
         let previous = previous.and_then(|path| {
@@ -420,19 +778,51 @@ impl App {
                 None
             }
         });
+        let video_path = formats::is_video(&path).then(|| path.clone());
         let (generation, cached) = loader.request(path, scan, previous);
         self.generation = generation;
+        if let Some(video) = self.video.take() {
+            self.hdr = video.into_surface().or(self.hdr.take());
+        }
         self.error = None;
+        self.hdr_notice = None;
         self.loading = cached.is_none();
-        self.pending_present = Some(cached.is_some());
-        if let Some(image) = cached {
-            self.image = Some(image);
-            self.view.reset();
+        self.pending_present = video_path.is_none().then_some(cached.is_some());
+        if let Some(path) = video_path {
+            self.image = None;
+            match Video::open(self.hwnd, &path, generation as usize) {
+                Ok(mut video) => {
+                    let sound = video.set_volume(self.video_volume).and_then(|_| {
+                        if self.video_muted {
+                            video.toggle_mute()
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    if let Err(error) = sound {
+                        self.media_error(error);
+                    } else {
+                        if self.hdr_enabled
+                            && let Err(error) = video.set_hdr(true)
+                        {
+                            self.hdr_enabled = false;
+                            self.hdr_notice = Some(error);
+                        }
+                        self.video = Some(video);
+                        if let Err(error) = self.ensure_player() {
+                            self.media_error(format!("Cannot create playback controls: {error}"));
+                        }
+                    }
+                }
+                Err(error) => self.media_error(error),
+            }
+        } else if let Some(image) = cached {
+            self.set_image(image);
             self.prefetch();
         }
         self.update_title();
         self.update_buttons();
-        self.invalidate();
+        self.layout();
     }
 
     fn prefetch(&self) {
@@ -462,18 +852,10 @@ impl App {
                     self.loading = false;
                     match result {
                         Ok(image) => {
-                            self.image = Some(image);
-                            self.view.reset();
+                            self.set_image(image);
                             self.prefetch();
                         }
-                        Err(error) => {
-                            self.error = Some(error);
-                            self.image = None;
-                            self.pending_present = None;
-                            if let Some(timings) = &mut self.timings {
-                                timings.record("error", self.requested_at, false, None);
-                            }
-                        }
+                        Err(error) => self.media_error(error),
                     }
                 }
                 Event::Directory { generation, files } if generation == self.generation => {
@@ -495,6 +877,7 @@ impl App {
         }
         self.update_title();
         self.update_buttons();
+        self.layout_edges();
         self.invalidate();
     }
 
@@ -519,7 +902,256 @@ impl App {
         }
     }
 
+    fn navigate_to(&mut self, index: usize) {
+        if index != self.index {
+            let previous = self.files.get(self.index).cloned();
+            self.index = index;
+            self.select(false, previous);
+        }
+    }
+
+    fn control_message(&mut self) {
+        let Some(command) = self.control.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        let result = self.control_action(command.request);
+        let _ = command.reply.send(result);
+    }
+
+    fn control_action(&mut self, request: automation::Request) -> automation::Reply {
+        use serde_json::json;
+        if request
+            .expected_generation
+            .is_some_and(|generation| generation != self.generation)
+        {
+            return Err(format!(
+                "The selection changed; current generation is {}.",
+                self.generation
+            ));
+        }
+        let needs_photo = |app: &Self| app.image.is_some() && !app.loading && app.error.is_none();
+        match request.action {
+            Action::Capabilities => {
+                return Ok(json!({
+                    "methods": automation::METHODS,
+                    "params": {
+                        "open": {"path": "local file path"},
+                        "navigate": {"target": ["previous", "next", "first", "last", {"index": "zero-based index"}]},
+                        "zoom": {"scale": "0.01 to 64 times decoded pixels"},
+                        "pan": {"x": "horizontal physical pixels from centre", "y": "vertical physical pixels from centre"},
+                        "rotate": {"quarter_turns": "signed, clockwise"},
+                        "fullscreen": {"enabled": "boolean"},
+                        "playback": {"paused": "boolean"},
+                        "seek": {"seconds": "absolute, clamped to the video duration"},
+                        "volume": {"level": "0 to 1"},
+                        "mute": {"enabled": "boolean"},
+                        "hdr": {"enabled": "boolean"}
+                    },
+                    "transport": "inherited-stdio",
+                    "maximum_request_bytes": 65536
+                }));
+            }
+            Action::State | Action::Exit => {}
+            Action::Open { path } => {
+                if path.is_empty() || path.contains('\0') {
+                    return Err("Open requires a valid file path.".into());
+                }
+                self.open(PathBuf::from(path));
+            }
+            Action::Navigate { target } => {
+                if self.browsing || self.files.is_empty() {
+                    return Err("The folder is not ready.".into());
+                }
+                let last = self.files.len() - 1;
+                let index = match target {
+                    Target::Previous => self.index.saturating_sub(1),
+                    Target::Next => (self.index + 1).min(last),
+                    Target::First => 0,
+                    Target::Last => last,
+                    Target::Index(index) if index <= last => index,
+                    Target::Index(_) => return Err("The folder index is out of bounds.".into()),
+                };
+                self.navigate_to(index);
+            }
+            Action::Zoom { scale }
+                if needs_photo(self) && scale.is_finite() && (0.01..=64.0).contains(&scale) =>
+            {
+                self.view.zoom = Some(scale);
+                self.clamp_pan();
+                self.invalidate();
+            }
+            Action::Pan { x, y } if needs_photo(self) && x.is_finite() && y.is_finite() => {
+                self.view.pan = (x, y);
+                self.clamp_pan();
+                self.invalidate();
+            }
+            Action::Fit if needs_photo(self) => self.command(FIT),
+            Action::Actual if needs_photo(self) => self.command(ACTUAL),
+            Action::Rotate { quarter_turns } if needs_photo(self) => {
+                self.view.turns =
+                    (i32::from(self.view.turns) + quarter_turns.rem_euclid(4)).rem_euclid(4) as u8;
+                self.view.pan = (0.0, 0.0);
+                self.invalidate();
+            }
+            Action::Zoom { .. }
+            | Action::Pan { .. }
+            | Action::Fit
+            | Action::Actual
+            | Action::Rotate { .. } => {
+                return Err("Viewport commands need a ready photo and valid coordinates.".into());
+            }
+            Action::Fullscreen { enabled } => {
+                if enabled != self.fullscreen.is_some() {
+                    self.command(FULLSCREEN);
+                }
+            }
+            Action::Playback { paused } => {
+                let video = self
+                    .video
+                    .as_mut()
+                    .filter(|_| !self.loading)
+                    .ok_or("No ready video.")?;
+                if video.paused() != paused {
+                    video.toggle_pause()?;
+                }
+                self.video_changed(true);
+            }
+            Action::Seek { seconds } => {
+                if !seconds.is_finite() {
+                    return Err("Seek position must be finite.".into());
+                }
+                let video = self
+                    .video
+                    .as_ref()
+                    .filter(|_| !self.loading)
+                    .ok_or("No ready video.")?;
+                video.seek_to(seconds)?;
+                self.video_changed(true);
+            }
+            Action::Volume { level } => {
+                if !(0.0..=1.0).contains(&level) {
+                    return Err("Volume must be between zero and one.".into());
+                }
+                let video = self
+                    .video
+                    .as_ref()
+                    .filter(|_| !self.loading)
+                    .ok_or("No ready video.")?;
+                video.set_volume(level)?;
+                (self.video_volume, self.video_muted) = (video.volume(), video.muted());
+                self.video_changed(true);
+            }
+            Action::Mute { enabled } => {
+                let video = self
+                    .video
+                    .as_ref()
+                    .filter(|_| !self.loading)
+                    .ok_or("No ready video.")?;
+                if video.muted() != enabled {
+                    video.toggle_mute()?;
+                }
+                self.video_muted = video.muted();
+                self.video_changed(true);
+            }
+            Action::Hdr { enabled } => {
+                if enabled != self.hdr_enabled {
+                    if let Err(error) = self.set_hdr(enabled) {
+                        let _ = self.set_hdr(false);
+                        self.hdr_notice = Some(error.clone());
+                        self.update_buttons();
+                        self.invalidate();
+                        return Err(error);
+                    }
+                    self.update_buttons();
+                    self.video_changed(true);
+                    self.invalidate();
+                }
+            }
+        }
+        Ok(self.control_state())
+    }
+
+    fn control_state(&self) -> serde_json::Value {
+        use serde_json::json;
+        let area = self.area();
+        let scale = self
+            .image
+            .as_ref()
+            .filter(|_| !self.loading)
+            .map(|image| self.view.scale(image.size(), (area.0, area.1)));
+        let path = self
+            .files
+            .get(self.index)
+            .map(|path| path.to_string_lossy());
+        let truncated = path
+            .as_ref()
+            .is_some_and(|path| path.chars().nth(8192).is_some());
+        let path = path.map(|path| path.chars().take(8192).collect::<String>());
+        let detail = |message: Option<&str>| {
+            message.map(|message| message.chars().take(1024).collect::<String>())
+        };
+        json!({
+            "generation": self.generation,
+            "render_revision": self.render_revision.get(),
+            "presented_revision": self.presented_revision,
+            "render_error": detail(self.render_error.as_deref()),
+            "path": path,
+            "path_truncated": truncated,
+            "loading": self.loading,
+            "browsing": self.browsing,
+            "error": detail(self.error.as_deref()),
+            "folder_error": detail(self.folder_error.as_deref()),
+            "selection": {"index": (!self.files.is_empty()).then_some(self.index), "count": self.files.len()},
+            "fullscreen": self.fullscreen.is_some(),
+            "viewport": {"width": area.0, "height": area.1, "top": area.2, "dpi_scale": self.dpi},
+            "hdr": {"enabled": self.hdr_enabled, "notice": detail(self.hdr_notice.as_deref())},
+            "photo": self.image.as_ref().filter(|_| !self.loading).map(|image| json!({
+                "dimensions": image.size(), "original_dimensions": image.original, "scale": scale,
+                "pan": self.view.pan, "quarter_turns": self.view.turns, "animated": image.animation.is_some(),
+                "frame": self.animation_frame
+            })),
+            "video": self.video.as_ref().map(|video| {
+                let timeline = video.timeline();
+                json!({"paused": video.paused(), "seeking": video.seeking(), "volume": video.volume(), "muted": video.muted(),
+                    "has_audio": video.has_audio(), "aspect_ratio": video.aspect_ratio(),
+                    "position_seconds": timeline.map(|(position, _)| position), "duration_seconds": timeline.map(|(_, duration)| duration)})
+            })
+        })
+    }
+
     fn command(&mut self, command: u16) {
+        if command == HDR {
+            if let Err(error) = self.set_hdr(!self.hdr_enabled) {
+                let _ = self.set_hdr(false);
+                self.hdr_notice = Some(error);
+            }
+            self.update_buttons();
+            self.video_changed(true);
+            self.invalidate();
+            return;
+        }
+        if let Some(video) = &mut self.video {
+            let result = match command {
+                PLAY_PAUSE => Some(video.toggle_pause()),
+                SEEK_BACK => Some(video.seek(-5)),
+                SEEK_FORWARD => Some(video.seek(5)),
+                MUTE => Some(video.toggle_mute()),
+                VIDEO_VOLUME_UP => Some(video.change_volume(0.05)),
+                VIDEO_VOLUME_DOWN => Some(video.change_volume(-0.05)),
+                FIRST => Some(video.seek_to(0.0)),
+                LAST => Some(video.seek(i64::MAX)),
+                _ => None,
+            };
+            if let Some(result) = result {
+                self.video_volume = video.volume();
+                self.video_muted = video.muted();
+                if let Err(error) = result {
+                    self.hdr_notice = Some(error);
+                }
+                self.video_changed(true);
+                return;
+            }
+        }
         match command {
             PREVIOUS | NEXT | FIRST | LAST if !self.files.is_empty() && !self.browsing => {
                 let next = match command {
@@ -528,11 +1160,7 @@ impl App {
                     FIRST => 0,
                     _ => self.files.len() - 1,
                 };
-                if next != self.index {
-                    let previous = self.files.get(self.index).cloned();
-                    self.index = next;
-                    self.select(false, previous);
-                }
+                self.navigate_to(next);
             }
             FIT => {
                 self.view.zoom = None;
@@ -542,8 +1170,8 @@ impl App {
                 self.view.zoom = Some(1.0);
                 self.view.pan = (0.0, 0.0);
             }
-            ROTATE => {
-                self.view.turns = (self.view.turns + 1) % 4;
+            ROTATE | ROTATE_LEFT => {
+                self.view.turns = (self.view.turns + if command == ROTATE { 1 } else { 3 }) % 4;
                 self.view.pan = (0.0, 0.0);
                 self.clamp_pan();
             }
@@ -608,6 +1236,7 @@ impl App {
     }
 
     fn paint(&mut self) {
+        let revision = self.render_revision.get();
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(self.hwnd, &mut paint);
@@ -622,12 +1251,29 @@ impl App {
                 return;
             }
             let result = (|| {
+                if self.video.is_none()
+                    && !self.loading
+                    && let Some(image) = self.animation_image().cloned()
+                    && let Some(surface) = &mut self.hdr
+                    && let Err(error) = surface.photo(&image, &self.view)
+                {
+                    self.hdr = None;
+                    self.hdr_enabled = false;
+                    self.hdr_notice = Some(format!("Cannot present HDR; showing SDR: {error}"));
+                    self.update_buttons();
+                    self.invalidate();
+                }
+                let image = if self.hdr.is_some() {
+                    None
+                } else {
+                    self.animation_image().cloned()
+                };
                 if self.renderer.is_none() {
                     self.renderer = Some(Renderer::new(self.dpi)?);
                 }
                 self.renderer.as_ref().unwrap().bind(dc, &b)?;
                 self.renderer.as_mut().unwrap().draw(
-                    self.image.as_ref(),
+                    image.as_ref(),
                     &self.view,
                     &status,
                     self.error.as_deref(),
@@ -637,24 +1283,28 @@ impl App {
             })();
             match result {
                 Ok(()) => {
+                    self.render_error = None;
                     if let Some(timings) = &mut self.timings {
                         if !timings.window_recorded {
                             timings.record("window", timings.start, false, None);
                             timings.window_recorded = true;
                         }
-                        if !self.loading && self.error.is_none() && self.image.is_some() {
-                            if let Some(cached) = self.pending_present.take() {
-                                timings.record(
-                                    "image",
-                                    self.requested_at,
-                                    cached,
-                                    self.image.as_deref(),
-                                );
-                            }
+                        if !self.loading
+                            && self.error.is_none()
+                            && self.image.is_some()
+                            && let Some(cached) = self.pending_present.take()
+                        {
+                            timings.record(
+                                "image",
+                                self.requested_at,
+                                cached,
+                                self.image.as_deref(),
+                            );
                         }
                     }
                 }
                 Err(error) => {
+                    self.render_error = Some(error.to_string());
                     self.renderer = None;
                     let brush = CreateSolidBrush(rgb(0x111214));
                     FillRect(dc, &b, brush);
@@ -672,7 +1322,17 @@ impl App {
                     }
                 }
             }
-            let _ = EndPaint(self.hwnd, &paint);
+            let ended = EndPaint(self.hwnd, &paint).as_bool();
+            if ended
+                && self.render_error.is_none()
+                && self.error.is_none()
+                && !self.loading
+                && self.render_revision.get() == revision
+                && self.video.as_ref().is_none_or(Video::frame_presented)
+                && self.hdr.as_ref().is_none_or(hdr::Surface::has_presented)
+            {
+                self.presented_revision = Some(revision);
+            }
         }
     }
 }
@@ -719,14 +1379,14 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT, font: Option<HFONT>) {
 
 fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
     let mut path = vec![0u16; 32768];
-    let filter: Vec<u16> = "Photos\0*.jpg;*.jpeg;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.webp;*.heic;*.heif;*.jxr;*.wdp\0All files\0*.*\0\0".encode_utf16().collect();
+    let filter = crate::formats::picker_filter();
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: windows::core::PWSTR(path.as_mut_ptr()),
         nMaxFile: path.len() as u32,
-        lpstrTitle: w!("Open a photo"),
+        lpstrTitle: w!("Open a photo or video"),
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
         ..Default::default()
     };
@@ -752,7 +1412,9 @@ fn keyboard(key: u32) -> Option<u16> {
         0x6d | 0xbd => ZOOM_OUT,
         0x30 | 0x60 => FIT,
         0x31 | 0x61 => ACTUAL,
+        0x52 if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => ROTATE_LEFT,
         0x52 => ROTATE,
+        0x48 => HDR,
         0x7a | 0x46 => FULLSCREEN,
         0x1b => ESCAPE,
         0x70 => HELP,
@@ -794,10 +1456,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         let state = &*pointer;
         // Native modal dialogs run their own message loop. Hold no App borrow here.
         if message == WM_COMMAND && wp.0 as u16 == OPEN {
-            if let Some(path) = open_dialog(hwnd) {
-                if let Ok(mut app) = state.try_borrow_mut() {
-                    app.open(path);
-                }
+            if let Some(path) = open_dialog(hwnd)
+                && let Ok(mut app) = state.try_borrow_mut()
+            {
+                app.open(path);
             }
             return LRESULT(0);
         }
@@ -829,7 +1491,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_SIZE => {
                 if wp.0 != SIZE_MINIMIZED as usize {
                     app.layout();
+                } else {
+                    app.sync_video_timer();
                 }
+                app.sync_animation_timer();
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
@@ -858,14 +1523,83 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 return LRESULT(0);
             }
             WM_DRAWITEM if lp.0 != 0 => {
-                draw_button(
-                    &*(lp.0 as *const DRAWITEMSTRUCT),
-                    app.font.as_ref().map(|font| font.0),
-                );
+                let item = &*(lp.0 as *const DRAWITEMSTRUCT);
+                if matches!(item.CtlID as u16, PREVIOUS | NEXT) {
+                    photo_ui::draw(item);
+                } else {
+                    draw_button(item, app.font.as_ref().map(|font| font.0));
+                }
                 return LRESULT(1);
             }
             WM_COMMAND => {
                 app.command(wp.0 as u16);
+                return LRESULT(0);
+            }
+            video::CHANGED if wp.0 == app.generation as usize => {
+                app.video_changed(true);
+                return LRESULT(0);
+            }
+            WM_TIMER if app.animation_timer == Some(wp.0) => {
+                app.advance_animation();
+                return LRESULT(0);
+            }
+            WM_TIMER if app.video_timer == Some(wp.0) => {
+                app.video_changed(false);
+                return LRESULT(0);
+            }
+            hdr::REPAINT => {
+                app.video_changed(true);
+                app.layout_edges();
+                app.invalidate();
+                return LRESULT(0);
+            }
+            WM_MOVE | WM_DISPLAYCHANGE | WM_ACTIVATEAPP
+                if (app.hdr.is_some() || app.video.is_some())
+                    && (message != WM_ACTIVATEAPP || wp.0 != 0) =>
+            {
+                let enabled = app.hdr_enabled;
+                if let Err(error) = app.set_hdr(enabled) {
+                    let _ = app.set_hdr(false);
+                    app.hdr_notice = Some(error);
+                }
+                app.update_buttons();
+                app.invalidate();
+            }
+            player_ui::SEEK_TO | player_ui::SET_VOLUME if lp.0 as u64 == app.generation => {
+                if message == player_ui::SEEK_TO
+                    && let Some(ui) = &app.player_ui
+                {
+                    ui.acknowledge_seek();
+                }
+                if let Some(video) = &app.video {
+                    let outcome = if message == player_ui::SEEK_TO {
+                        video
+                            .timeline()
+                            .ok_or_else(|| "Video is not seekable yet.".to_owned())
+                            .and_then(|(_, duration)| {
+                                video.seek_to(
+                                    duration * wp.0.min(player_ui::SEEK_MAX as usize) as f64
+                                        / f64::from(player_ui::SEEK_MAX),
+                                )
+                            })
+                    } else {
+                        video.set_volume(wp.0.min(100) as f64 / 100.0)
+                    };
+                    let sound = (video.volume(), video.muted());
+                    (app.video_volume, app.video_muted) = sound;
+                    if let Err(error) = outcome {
+                        app.hdr_notice = Some(error);
+                    }
+                    app.video_changed(true);
+                }
+                return LRESULT(0);
+            }
+            player_ui::ACTIVITY if lp.0 as u64 == app.generation => {
+                app.video_changed(true);
+                return LRESULT(0);
+            }
+            automation::READY => {
+                app.control_message();
                 return LRESULT(0);
             }
             loader::READY => {
@@ -891,6 +1625,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
                 return LRESULT(0);
             }
+            WM_LBUTTONDOWN if app.video.is_some() && !app.loading => {
+                let (_, y) = point(lp);
+                let area = app.area();
+                if y as f32 >= area.2 && (y as f32) < area.2 + area.1 {
+                    let _ = SetFocus(Some(hwnd));
+                    app.command(PLAY_PAUSE);
+                }
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN if app.image.is_some() && !app.loading => {
                 let p = point(lp);
                 let area = app.area();
@@ -898,6 +1641,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     app.dragging = Some((p, app.view.pan));
                     SetCapture(hwnd);
                     let _ = SetFocus(Some(hwnd));
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if app.video.is_some() => {
+                if let Some(ui) = &app.player_ui
+                    && ui.activity(false)
+                {
+                    app.video_changed(true);
                 }
                 return LRESULT(0);
             }
@@ -983,7 +1734,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let result = run_window(options.photo, timings);
+        let result = run_window(options.photo, timings, options.control);
         CoUninitialize();
         result
     }
@@ -992,6 +1743,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 unsafe fn run_window(
     photo: Option<PathBuf>,
     timings: Option<Timings>,
+    control: Option<automation::Mode>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -1028,6 +1780,9 @@ unsafe fn run_window(
             app.hwnd = hwnd;
             app.dpi = GetDpiForWindow(hwnd) as f32 / 96.0;
             app.loader = Some(Loader::new(hwnd)?);
+            if let Some(mode) = control {
+                app.control = Some(automation::start(hwnd, mode)?);
+            }
             app.create_buttons()?;
             if let Some(photo) = photo {
                 app.open(photo);
@@ -1054,16 +1809,52 @@ unsafe fn run_window(
             if message.message == WM_KEYDOWN {
                 // Owner-drawn buttons do not acquire the dialog manager's default
                 // pushbutton behaviour. Enter still activates the focused control.
+                let key = message.wParam.0 as u32;
+                let (controls_key, player_button) = if let Ok(app) = state.try_borrow() {
+                    app.player_ui
+                        .as_ref()
+                        .filter(|_| app.video.is_some())
+                        .map_or((false, false), |ui| {
+                            ui.wake();
+                            (
+                                ui.handles_key(message.hwnd, key),
+                                ui.is_button(message.hwnd),
+                            )
+                        })
+                } else {
+                    (false, false)
+                };
+                if controls_key {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                    continue;
+                }
                 if message.wParam.0 == VK_RETURN.0 as usize
-                    && GetParent(message.hwnd).ok() == Some(hwnd)
+                    && (GetParent(message.hwnd).ok() == Some(hwnd) || player_button)
                     && IsWindowEnabled(message.hwnd).as_bool()
                 {
                     SendMessageW(message.hwnd, BM_CLICK, None, None);
                     continue;
                 }
-                if let Some(command) = keyboard(message.wParam.0 as u32) {
+                let playback = state.try_borrow().is_ok_and(|app| app.video.is_some());
+                let command = if playback && GetKeyState(VK_CONTROL.0 as i32) >= 0 {
+                    match key {
+                        0x20 | 0x4b => Some(PLAY_PAUSE),
+                        0x25 | 0x4a => Some(SEEK_BACK),
+                        0x27 | 0x4c => Some(SEEK_FORWARD),
+                        0x4d => Some(MUTE),
+                        0x26 => Some(VIDEO_VOLUME_UP),
+                        0x28 => Some(VIDEO_VOLUME_DOWN),
+                        _ => keyboard(key),
+                    }
+                } else {
+                    keyboard(key)
+                };
+                if let Some(command) = command {
                     // A held toggle key changes state once, not on every repeat.
-                    if command == FULLSCREEN && message.lParam.0 & (1 << 30) != 0 {
+                    if matches!(command, FULLSCREEN | PLAY_PAUSE | MUTE | HDR)
+                        && message.lParam.0 & (1 << 30) != 0
+                    {
                         continue;
                     }
                     // Space activates a focused native button. Other shortcuts stay global.

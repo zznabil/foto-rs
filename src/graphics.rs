@@ -244,7 +244,7 @@ impl Renderer {
             } else {
                 let center = (top + bottom) / 2.0;
                 self.text(
-                    "Could not open this photo",
+                    "Could not open this file",
                     rect(
                         20.0 * dpi,
                         center - 50.0 * dpi,

@@ -4,7 +4,7 @@ Foto favors a small native viewer, read-only image handling, predictable resourc
 
 ## Windows prerequisites
 
-Use an x64 Windows desktop, Microsoft C++ build tools and the Windows SDK, Rust through rustup, and Python 3.14.7. `rust-toolchain.toml` pins Rust 1.98.1, Clippy, rustfmt and the library notices supplied with rust-docs. CI also compiles against the declared Rust 1.85 minimum.
+Use an x64 Windows desktop, Microsoft C++ build tools and the Windows SDK, Rust through rustup, and Python 3.14.7. `rust-toolchain.toml` pins Rust 1.98.1, Clippy, rustfmt and the library notices supplied with rust-docs. CI also compiles against the declared Rust 1.88 minimum.
 
 ```powershell
 rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt,rust-docs --target x86_64-pc-windows-msvc

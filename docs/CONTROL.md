@@ -1,0 +1,11 @@
+# Foto local control
+
+Foto supports one opt-in external controller per viewer. Start the executable as a child process with inherited anonymous standard-input and standard-output pipes and pass `--control` (newline-delimited JSON) or `--mcp` (MCP over stdio). The launcher holds the only control capability: Foto opens no named endpoint, does not discover other sessions, and does not register a server. Do not forward the pipes to an untrusted peer. With neither switch, Foto does not start a control worker. Pipe EOF closes the opt-in viewer.
+
+The control worker accepts one request at a time, at most 64 KiB per line. The window thread owns playback and view state. Queries return a bounded current snapshot rather than an unbounded event history. The snapshot reports the selection generation, loading/failure state, viewport and effective scale, media details and video/HDR state. No command edits an original, writes screenshots or changes display settings. Exit sends its reply before requesting window close.
+ 
+Mutations may return before drawing. Poll `state` with your own deadline; stop on `error` or `render_error`. A matching `presented_revision` and `render_revision` acknowledges a finished native paint (and, where applicable, GPU presentation and a fresh frame after seeking). Require the expected selection generation and a revision at least as recent as the mutation response. Intermediate revisions may be superseded. This is not a compositor, scanout, input-to-display or physical latency guarantee.
+
+Send `{ "method": "state" }` with `--control`. The `capabilities` method lists operations. With `--mcp`, call the `foto` tool with the same method and parameters. A controller can use the child PID with native UI Automation if it also needs the visible control tree.
+
+Photo mode puts previous and next buttons inside the viewing area, against the side edges at its vertical centre. Their captions are not duplicated in the toolbar. Buttons have stable accessible names and remain tabbable when enabled. Panning starts only in the image area outside the button hit targets. Page Up and Page Down browse either medium; video retains its playback strip and uses Left and Right for seeking. The viewport geometry applies after resizing and in full screen.

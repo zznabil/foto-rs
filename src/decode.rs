@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::{os::windows::ffi::OsStrExt, path::Path, ptr::null};
+use std::{os::windows::ffi::OsStrExt, path::Path, ptr::null, sync::Arc};
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, E_OUTOFMEMORY, GENERIC_READ},
@@ -14,6 +14,9 @@ use windows::{
     core::{Interface, PCWSTR, w},
 };
 
+mod gif;
+mod heif;
+
 pub const MAX_PIXELS: u64 = 32_000_000;
 pub const MAX_EDGE: u32 = 8192;
 
@@ -22,9 +25,24 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub original: (u32, u32),
+    pub(crate) animation: Option<Box<Animation>>,
+}
+
+pub(crate) struct Animation {
+    pub(crate) frames: Vec<Arc<Image>>, // Further frames; the first belongs to Image.
+    pub(crate) delays_ms: Vec<u32>,
+    pub(crate) plays: Option<u32>,
 }
 
 impl Image {
+    pub(crate) fn byte_size(&self) -> usize {
+        self.pixels.len()
+            * self
+                .animation
+                .as_ref()
+                .map_or(1, |animation| 1 + animation.frames.len())
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -60,6 +78,17 @@ impl Decoder {
     }
 
     pub fn load(&self, path: &Path) -> Result<Image, String> {
+        match crate::formats::route(path) {
+            Some(crate::formats::Route::Svg) => return crate::svg::load(path),
+            Some(crate::formats::Route::Webp) => return crate::webp::load(path),
+            Some(crate::formats::Route::Heif) => {
+                return match unsafe { self.load_inner(path) } {
+                    Ok(image) => Ok(image),
+                    Err(_) => heif::load(path),
+                };
+            }
+            _ => {}
+        }
         unsafe { self.load_inner(path) }
             .map_err(|e| format!("Windows could not decode this image ({e})."))
     }
@@ -98,6 +127,12 @@ impl Decoder {
                     GENERIC_READ,
                     WICDecodeMetadataCacheOnDemand,
                 )?;
+                if decoder.GetContainerFormat()? == GUID_ContainerFormatGif {
+                    let count = decoder.GetFrameCount()?;
+                    drop(decoder);
+                    return gif::load(&self.factory, path, Vec::new(), count)
+                        .map(gif::Media::into_image);
+                }
                 let frame = decoder.GetFrame(0)?;
                 let orientation = exif_orientation(&frame);
                 (frame.cast()?, orientation)
@@ -167,6 +202,7 @@ impl Decoder {
                 width,
                 height,
                 original,
+                animation: None,
             })
         }
     }
