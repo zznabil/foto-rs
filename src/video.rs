@@ -649,12 +649,29 @@ mod tests {
         UI::WindowsAndMessaging::*,
     };
 
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn local(name: &str, bytes: &[u8]) -> Self {
+            let fixture =
+                Self(std::env::temp_dir().join(format!("foto-{}-{name}", std::process::id())));
+            fs::write(&fixture.0, bytes).unwrap();
+            fixture
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn accepts_local_files_and_rejects_nonlocal_or_missing_paths() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/colors.png");
-        assert!(local_file(&fixture).is_ok());
-        assert!(local_file(fixture.parent().unwrap()).is_err());
-        assert!(local_file(&fixture.with_extension("missing")).is_err());
+        let fixture = Fixture::local("colors.png", include_bytes!("../tests/fixtures/colors.png"));
+        assert!(local_file(&fixture.0).is_ok());
+        assert!(local_file(fixture.0.parent().unwrap()).is_err());
+        assert!(local_file(&fixture.0.with_extension("missing")).is_err());
         assert!(local_file(Path::new(r"\\server\share\clip.mp4")).is_err());
         assert!(local_file(Path::new("https://example.invalid/clip.mp4")).is_err());
     }
@@ -689,20 +706,10 @@ mod tests {
                 )
                 .unwrap(),
             );
-            struct Fixture(PathBuf);
-            impl Drop for Fixture {
-                fn drop(&mut self) {
-                    let _ = fs::remove_file(&self.0);
-                }
-            }
-            let playback = Fixture(
-                std::env::temp_dir().join(format!("foto-playback-{}.mkv", std::process::id())),
-            );
-            fs::write(
-                &playback.0,
+            let playback = Fixture::local(
+                "playback.mkv",
                 include_bytes!("../tests/fixtures/playback.mkv"),
-            )
-            .unwrap();
+            );
             let mut video = Video::open(window.0, &playback.0, 0).unwrap();
             let wait_for = |video: &mut Video, check: &dyn Fn(&Video) -> bool, label: &str| {
                 let deadline = Instant::now() + Duration::from_secs(5);
