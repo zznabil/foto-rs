@@ -42,10 +42,15 @@ fn inspect(hwnd: HWND, invoke_fit: bool) -> Result<()> {
                 let name = current.CurrentName()?.to_string();
                 let kind = current.CurrentControlType()?;
                 println!("CONTROL {id} {name} type={}", kind.0);
-                if name != expected[id - 100] || kind != UIA_ButtonControlTypeId {
+                let expected_kind = if id == 146 {
+                    UIA_CheckBoxControlTypeId
+                } else {
+                    UIA_ButtonControlTypeId
+                };
+                if name != expected[index].1 || kind != expected_kind {
                     return Err(Error::new(
                         E_FAIL,
-                        "Control is not a correctly named UIA button",
+                        format!("Unexpected UIA name or role for control {id}: {name}"),
                     ));
                 }
                 if id == 146 {

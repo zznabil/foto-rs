@@ -3,7 +3,7 @@ use crate::{
     automation::{self, Action, Target},
     decode::Image,
     formats,
-    graphics::{Renderer, STATUS, TOOLBAR},
+    graphics::{PHOTO_CHROME, Renderer, STATUS, TOOLBAR},
     hdr,
     loader::{self, Event, Loader},
     photo_ui::{self, NEXT, PREVIOUS},
@@ -59,24 +59,50 @@ const ROTATE_LEFT: u16 = 132;
 const VIDEO_VOLUME_UP: u16 = 134;
 const VIDEO_VOLUME_DOWN: u16 = 135;
 
-const BUTTONS: &[(u16, &str, i32)] = &[
-    (OPEN, "Open", 72),
-    (FIT, "Fit", 52),
-    (ACTUAL, "100%", 64),
-    (ROTATE_LEFT, "Rotate left", 86),
-    (ROTATE, "Rotate right", 94),
-    (HDR, "HDR", 62),
-    (FULLSCREEN, "Full screen", 100),
-    (HELP, "Help", 60),
+const BUTTONS: &[(u16, &str, i32, PCWSTR, u16)] = &[
+    (OPEN, "Open", 72, w!("Open (Ctrl+O)"), 0),
+    (FIT, "Fit", 52, w!("Fit to window (0)"), 0xe9a6),
+    (ACTUAL, "100%", 64, w!("Actual size (1)"), 0),
+    (
+        ROTATE_LEFT,
+        "Rotate left",
+        86,
+        w!("Rotate left (Shift+R)"),
+        0xe7a7,
+    ),
+    (ROTATE, "Rotate right", 94, w!("Rotate right (R)"), 0xe7ad),
+    (HDR, "HDR", 62, w!("HDR enhancement (H)"), 0),
+    (
+        FULLSCREEN,
+        "Full screen",
+        100,
+        w!("Full screen (F11)"),
+        0xe740,
+    ),
+    (HELP, "Help", 60, w!("Help and keyboard shortcuts"), 0xe897),
 ];
 
-fn toolbar_geometry(width: f32, dpi: f32) -> (f32, [RECT; 8]) {
-    let left = 14.0 * dpi;
+fn toolbar_geometry(width: f32, dpi: f32, photo: bool) -> (f32, [RECT; 8]) {
+    let (margin, padding, step) = if photo {
+        (8.0, 4.0, 36.0)
+    } else {
+        (14.0, 10.0, 40.0)
+    };
+    let left = margin * dpi;
     let mut x = left;
     let mut y = padding * dpi;
     let mut positions = [RECT::default(); 8];
-    for (index, &(id, _, width_dip)) in BUTTONS.iter().enumerate() {
-        let button_width = width_dip as f32 * dpi;
+    for (index, &(id, _, width_dip, _, _)) in BUTTONS.iter().enumerate() {
+        let button_width = if photo {
+            match id {
+                HDR => 48.0,
+                OPEN => 44.0,
+                ACTUAL => 40.0,
+                _ => 32.0,
+            }
+        } else {
+            width_dip as f32
+        } * dpi;
         if x > left && x + button_width > width - left {
             x = left;
             y += step * dpi;
@@ -87,9 +113,18 @@ fn toolbar_geometry(width: f32, dpi: f32) -> (f32, [RECT; 8]) {
             right: (x + button_width).round() as i32,
             bottom: (y + 32.0 * dpi).round() as i32,
         };
-        x += button_width + if id == OPEN { 16.0 } else { 4.0 } * dpi;
+        x += button_width
+            + match (photo, id) {
+                (true, OPEN | ROTATE | HDR) => 6.0,
+                (true, _) => 2.0,
+                (false, OPEN) => 16.0,
+                (false, _) => 4.0,
+            } * dpi;
     }
-    ((y + 42.0 * dpi).max(TOOLBAR * dpi), positions)
+    (
+        (y + (32.0 + padding) * dpi).max(if photo { 40.0 } else { TOOLBAR } * dpi),
+        positions,
+    )
 }
 
 const HELP_TEXT: PCWSTR = w!(
@@ -296,6 +331,14 @@ impl App {
         (b.right as f32, (bottom - top).max(1.0), top)
     }
 
+    fn status_height(&self) -> f32 {
+        if self.video.is_none() {
+            PHOTO_CHROME
+        } else {
+            STATUS
+        }
+    }
+
     fn invalidate(&self) {
         self.render_revision
             .set(self.render_revision.get().wrapping_add(1));
@@ -463,6 +506,25 @@ impl App {
                 DEFAULT_PITCH.0 as u32,
                 w!("Segoe UI"),
             );
+            let icons = CreateFontW(
+                -(17.0 * self.dpi).round() as i32,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Segoe MDL2 Assets"),
+            );
+            if !icons.is_invalid() {
+                self.photo_icons = Some(Font(icons));
+            }
             if !font.is_invalid() {
                 for &(_, button) in &self.buttons {
                     SendMessageW(
@@ -1374,7 +1436,15 @@ unsafe fn draw_button(
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
-        let tint = if pressed {
+        let tint = if photo {
+            if pressed {
+                0x3b3e45
+            } else if (!disabled && photo_ui::hovered(item.hwndItem)) || focused {
+                0x30343b
+            } else {
+                0x191a1d
+            }
+        } else if pressed {
             0x3b3e45
         } else if focused {
             0x303239
@@ -1384,7 +1454,10 @@ unsafe fn draw_button(
         let brush = CreateSolidBrush(rgb(tint));
         FillRect(item.hDC, &item.rcItem, brush);
         let _ = DeleteObject(brush.into());
-        let previous = font.map(|font| SelectObject(item.hDC, font.into()));
+        let previous = icon
+            .map(|(_, font)| font)
+            .or(font)
+            .map(|font| SelectObject(item.hDC, font.into()));
         SetBkMode(item.hDC, TRANSPARENT);
         SetTextColor(item.hDC, rgb(if disabled { 0x626670 } else { 0xe2e4e9 }));
         let mut text = [0u16; 64];
@@ -1571,7 +1644,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 if matches!(item.CtlID as u16, PREVIOUS | NEXT) {
                     photo_ui::draw(item, photo);
                 } else {
-                    draw_button(item, app.font.as_ref().map(|font| font.0));
+                    let text = app.font.as_ref().map(|font| font.0);
+                    let icon = if photo {
+                        BUTTONS
+                            .iter()
+                            .find(|entry| u32::from(entry.0) == item.CtlID)
+                            .and_then(|entry| {
+                                app.photo_icons.as_ref().map(|font| (entry.4, font.0))
+                            })
+                            .filter(|(glyph, _)| *glyph != 0)
+                    } else {
+                        None
+                    };
+                    draw_button(item, text, photo, icon);
                 }
                 return LRESULT(1);
             }
@@ -1931,17 +2016,19 @@ mod tests {
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             for width_dip in [340.0, 360.0, 512.0, 760.0, 1100.0] {
                 let width = width_dip * dpi;
-                let (height, buttons) = toolbar_geometry(width, dpi);
-                for (index, button) in buttons.iter().enumerate() {
-                    assert!(button.left >= 0 && button.right <= width.round() as i32);
-                    assert!(button.top >= 0 && button.bottom <= height.round() as i32);
-                    for other in &buttons[index + 1..] {
-                        assert!(
-                            button.right <= other.left
-                                || other.right <= button.left
-                                || button.bottom <= other.top
-                                || other.bottom <= button.top
-                        );
+                for photo in [false, true] {
+                    let (height, buttons) = toolbar_geometry(width, dpi, photo);
+                    for (index, button) in buttons.iter().enumerate() {
+                        assert!(button.left >= 0 && button.right <= width.round() as i32);
+                        assert!(button.top >= 0 && button.bottom <= height.round() as i32);
+                        for other in &buttons[index + 1..] {
+                            assert!(
+                                button.right <= other.left
+                                    || other.right <= button.left
+                                    || button.bottom <= other.top
+                                    || other.bottom <= button.top
+                            );
+                        }
                     }
                 }
             }

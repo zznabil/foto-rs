@@ -4,7 +4,13 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         UI::{
-            Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
+            Controls::{
+                DRAWITEMSTRUCT, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+                ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
+                TTM_ACTIVATE, TTM_ADDTOOLW, TTS_ALWAYSTIP, TTTOOLINFOW, WM_MOUSELEAVE,
+            },
+            Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+            Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -33,6 +39,114 @@ pub(crate) fn create(parent: HWND) -> Result<[(u16, HWND); 2]> {
         .map(|window| (id, window))
     };
     Ok([create(PREVIOUS, w!("Previous"))?, create(NEXT, w!("Next"))?])
+}
+
+pub(crate) fn tooltips(
+    owner: HWND,
+    tools: impl IntoIterator<Item = (HWND, PCWSTR)>,
+) -> Result<HWND> {
+    unsafe {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_WIN95_CLASSES,
+        })
+        .ok()?;
+        let window = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(owner),
+            None,
+            None,
+            None,
+        )?;
+        for (button, text) in tools {
+            let info = TTTOOLINFOW {
+                // Version 5 common controls expect the v2 TOOLINFO ABI, without lpReserved.
+                cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: owner,
+                uId: button.0 as usize,
+                // The control keeps this pointer. Every tool supplies a static wide literal.
+                lpszText: PWSTR(text.0.cast_mut()),
+                ..Default::default()
+            };
+            let added = SendMessageW(
+                window,
+                TTM_ADDTOOLW,
+                None,
+                Some(LPARAM((&raw const info) as isize)),
+            );
+            let error = if added.0 == 0 {
+                "Cannot register the photo tooltip"
+            } else if !SetWindowSubclass(button, Some(hover_proc), 1, 0).as_bool() {
+                "Cannot track photo button hover"
+            } else {
+                continue;
+            };
+            let _ = DestroyWindow(window);
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                error,
+            ));
+        }
+        Ok(window)
+    }
+}
+
+pub(crate) unsafe fn activate_tooltips(window: HWND, enabled: bool) {
+    unsafe {
+        SendMessageW(
+            window,
+            TTM_ACTIVATE,
+            Some(WPARAM(usize::from(enabled))),
+            None,
+        );
+    }
+}
+
+unsafe extern "system" fn hover_proc(
+    window: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    tracked: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_MOUSEMOVE && tracked == 0 {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: window,
+                ..Default::default()
+            };
+            if TrackMouseEvent(&mut event).is_ok() {
+                let _ = SetWindowSubclass(window, Some(hover_proc), id, 1);
+                let _ = InvalidateRect(Some(window), None, false);
+            }
+        } else if message == WM_MOUSELEAVE {
+            let _ = SetWindowSubclass(window, Some(hover_proc), id, 0);
+            let _ = InvalidateRect(Some(window), None, false);
+        }
+        DefSubclassProc(window, message, w, l)
+    }
+}
+
+pub(crate) fn hovered(window: HWND) -> bool {
+    unsafe {
+        let mut cursor = POINT::default();
+        let mut rect = RECT::default();
+        GetCursorPos(&mut cursor).is_ok()
+            && GetWindowRect(window, &mut rect).is_ok()
+            && PtInRect(&rect, cursor).as_bool()
+            && WindowFromPoint(cursor) == window
+    }
 }
 
 pub(crate) fn geometry(view: RECT, dpi: f32) -> [RECT; 2] {
